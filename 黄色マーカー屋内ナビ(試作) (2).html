@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>黄色マーカー屋内ナビ(試作)</title>
+<style>
+:root{box-sizing:border-box;--bg:#fff;--fg:#111;--bd:#bbb;--card:#f3f3f3;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#111;--fg:#f4f4f4;--bd:#444;--card:#1e1e1e}}
+:root[data-theme="dark"]{--bg:#111;--fg:#f4f4f4;--bd:#444;--card:#1e1e1e}
+html,body{margin:0}
+body{background:var(--bg);color:var(--fg);font-family:system-ui,"Noto Sans JP",sans-serif;padding:12px;max-width:640px;margin:0 auto}
+h1{font-size:1.15rem;margin:4px 0 10px}
+#go{display:block;width:100%;min-height:34vh;font-size:2rem;font-weight:700;border:0;border-radius:18px;background:#ffd43b;color:#111}
+#go.on{background:#e5484d;color:#fff}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:10px;margin-top:10px;font-size:.9rem}
+canvas{width:100%;border-radius:8px;background:#000;display:block}
+#log{font-size:1.05rem;font-weight:600;margin:8px 0}
+label{display:block;margin-top:6px}input[type=range]{width:100%}
+#vo{display:block;width:100%;min-height:16vh;margin-top:10px;font-size:1.4rem;font-weight:700;border:2px solid var(--fg);border-radius:18px;background:var(--card);color:var(--fg)}
+#vmsg{margin-top:8px;font-size:.95rem}
+.rb{padding:14px;font-size:1.1rem;margin:4px;border:2px solid var(--fg);border-radius:12px;background:var(--card);color:var(--fg)}
+.rb[aria-pressed="true"]{background:#ffd43b;color:#111}
+</style></head><body>
+<h1>黄色マーカー屋内ナビ(試作・第一段階)</h1>
+<button id="go" aria-label="案内を開始">開始</button>
+<button id="vo" aria-label="音声で開始(待機する)">音声で開始(待機する)</button>
+<div id="vmsg"></div>
+<div class="card"><div id="dmsg">目的地: 未選択(ボタンを押すか、部屋の名前を言ってください)</div><div id="destbox"></div></div>
+<div class="card"><div id="log">待機中</div><div id="st"></div><div id="raw"></div>
+<canvas id="c" width="160" height="120"></canvas></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jsQR/1.4.0/jsQR.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const v=document.createElement('video');v.setAttribute('playsinline','');v.muted=true;
+const cv=$('c'),ctx=cv.getContext('2d',{willReadFrequently:true});
+const P={hmin:38,hmax:72,smin:45,vmin:35,fov:60,pitch:40,cam:125,cane:140};
+
+let running=false,stream,wake,timer,startT,busy=false,cur=null,lastSpeak=0;
+let S;
+let det=null;try{if('BarcodeDetector' in window)det=new BarcodeDetector({formats:['qr_code']})}catch(e){det=null}
+const ROOMS={};
+function roomName(t){
+ t=t.trim();if(ROOMS[t])return ROOMS[t];
+ if(/^https?:\/\//i.test(t)){
+  try{const u=new URL(t);
+   for(const k of ['room','name','n','r','q','place','title']){const x=u.searchParams.get(k);if(x)return ROOMS[x]||x}
+   const hs=decodeURIComponent(u.hash.replace(/^#/,''));if(hs)return ROOMS[hs]||hs;
+   const seg=u.pathname.split('/').filter(Boolean).pop();if(seg){const s=decodeURIComponent(seg).replace(/\.[a-z0-9]+$/i,'');if(ROOMS[s]||/[^\x00-\x7F]/.test(s))return ROOMS[s]||s}
+  }catch(e){}
+  const s=t.replace(/^https?:\/\//i,'').replace(/\/+$/,'');
+  return /[^\x00-\x7F]/.test(s)||!s.includes('.')?(ROOMS[s]||s):'';
+ }
+ return ROOMS[t]||t;
+}
+const arriveMsg=()=>S.room?S.room+'に到着しました。ゴールです。':'ゴールです。到着しました。';
+let qBusy=false;const qc=document.createElement('canvas'),qx=qc.getContext('2d',{willReadFrequently:true});
+async function readQR(){
+ if(qBusy||!v.videoWidth)return null;qBusy=true;
+ try{
+  if(det){try{const r=await det.detect(v);if(r.length&&r[0].rawValue){const bb=r[0].boundingBox;return {t:r[0].rawValue,x:bb.x+bb.width/2,y:bb.y+bb.height/2}}}catch(e){det=null}}
+  if(window.jsQR){qc.width=v.videoWidth;qc.height=v.videoHeight;qx.drawImage(v,0,0);const d=qx.getImageData(0,0,qc.width,qc.height);const c=jsQR(d.data,d.width,d.height,{inversionAttempts:'attemptBoth'});if(c&&c.data){const l=c.location;return {t:c.data,x:(l.topLeftCorner.x+l.bottomRightCorner.x)/2,y:(l.topLeftCorner.y+l.bottomRightCorner.y)/2}}}
+ }catch(e){}finally{qBusy=false}
+ return null;
+}
+function reset(){S={state:'seek',room:'',lastQR:0,goalT:0,cnt:{sq:0,ci:0},lastSq:0,lastCi:0,route:null,next:0,toRoom:false,armGoal:false,goalSaid:false,ciFar:false,ciNear:false,
+ angS:null,hCand:0,hN:0,hLast:0,lastLost:0,lastAny:performance.now(),lastSeekMsg:0}}
+let sQ=[],sp=false,curIt=null;
+const GUIDE=/^(線からずれ|線の上です|直進してください|右へ|左へ|直進$|そのまま|まだずれ)|が見えます。/;
+function prio(t){
+ if(/^(停止しました|円の上です。止まってください。|ゴールの四角の上です。止まってください。|円で、.+曲がってください。|.+に到着しました。ゴールです。|ゴールです。到着しました。)/.test(t))return 1;
+ if(/が見えます。/.test(t))return 4;
+ if(/^(そのまま|まだずれ|現在地の四角のQR|QRコードを読み取れません)/.test(t))return 5;
+ if(/(の四角があります。|線に沿って進んでください。|部屋の名前を読み取ります|^現在地は|^線が見えません|^先に目的地|^カメラを使えません|^このブラウザでは)/.test(t))return 2;
+ return 3;
+}
+function parts(t){const m=t.match(/^((?:円の上です。|ゴールの四角の上です。)止まってください。)(.+)$/);return m?[m[1],m[2]]:[t]}
+function pump(){
+ const now=performance.now();
+ sQ=sQ.filter(x=>!x.exp||now-x.born<x.exp);
+ if(sp||!sQ.length){busy=sp||sQ.length>0;return}
+ sQ.sort((a,b)=>a.p-b.p||a.born-b.born);
+ const it=sQ.shift();sp=true;busy=true;curIt=it;
+ $('log').textContent=it.t;
+ const u=new SpeechSynthesisUtterance(it.t);u.lang='ja-JP';u.rate=1.1;cur=u;
+ const e=()=>{if(cur===u){sp=false;curIt=null;busy=sQ.length>0;pump()}};
+ u.onend=e;u.onerror=e;
+ if(it.p<=2&&navigator.vibrate)navigator.vibrate(200);
+ speechSynthesis.speak(u);lastSpeak=performance.now();
+}
+function speak(t){
+ if(!('speechSynthesis' in window)){$('log').textContent=t;return}
+ const now=performance.now();
+ for(const s of parts(t)){
+  const p=prio(s),g=GUIDE.test(s);
+  if(sQ.some(x=>x.t===s))continue;
+  if(g)sQ=sQ.filter(x=>!(x.g&&x.p===p));
+  sQ.push({t:s,p,g,born:now,exp:(g||p>=4)?3000:0});
+ }
+ if(sp&&curIt&&curIt.p>1){
+  const top=Math.min(...sQ.map(x=>x.p));
+  if(top<curIt.p){const c=curIt;cur=null;try{speechSynthesis.cancel()}catch(e){}sp=false;curIt=null;if(c.p===2)sQ.push(c)}
+ }
+ busy=true;pump();
+}
+let AC=null;
+function beep(){try{AC=AC||new (window.AudioContext||window.webkitAudioContext)();if(AC.resume)AC.resume();const o=AC.createOscillator(),g=AC.createGain();o.frequency.value=880;g.gain.value=0.2;o.connect(g);g.connect(AC.destination);o.start();o.stop(AC.currentTime+0.15)}catch(e){}if(navigator.vibrate)navigator.vibrate(100)}
+function hourOf(x,w){
+ const f=(w/2)/Math.tan(P.fov/2*Math.PI/180);
+ return Math.atan((x-w/2)/f)*180/Math.PI;
+}
+function toHour(ang){return side(ang)}
+function hText(h){return h==='直進'?'直進':h+'へ'}
+const side=(a,ref=0)=>{const d=a-ref;return d>15?'右':d<-15?'左':'直進'};
+function holeMap(b,lab,w){
+ const bw=b.x1-b.x0+1,bh=b.y1-b.y0+1,R=new Uint8Array(bw*bh),st=[];
+ const go=(x,y)=>{const i=y*bw+x;if(!R[i]&&lab[(y+b.y0)*w+x+b.x0]!==b.id){R[i]=1;st.push(i)}};
+ for(let x=0;x<bw;x++){go(x,0);go(x,bh-1)}
+ for(let y=0;y<bh;y++){go(0,y);go(bw-1,y)}
+ while(st.length){const i=st.pop(),x=i%bw,y=(i-x)/bw;if(x>0)go(x-1,y);if(x<bw-1)go(x+1,y);if(y>0)go(x,y-1);if(y<bh-1)go(x,y+1)}
+ return R;
+}
+function makeGeo(w,h){
+ const f=(w/2)/Math.tan(P.fov/2*Math.PI/180),hc=P.cam/100,th=P.pitch*Math.PI/180;
+ return (x,y)=>{
+  const ph=Math.atan((y-h/2)/f),al=th+ph;
+  if(al<0.05)return {d:99,a:0,ok:false};
+  const z=hc/Math.sin(al)*Math.cos(ph),d=hc/Math.tan(al);
+  return {d,a:Math.atan2((x-w/2)/f*z,d)*180/Math.PI,ok:true};
+ };
+}
+function analyze(w,h){
+ const G=makeGeo(w,h);
+ const d=ctx.getImageData(0,0,w,h).data,N=w*h,m=new Uint8Array(N);
+ const sm=P.smin/100,vm=P.vmin/100;
+ for(let i=0,j=0;i<N;i++,j+=4){
+  const r=d[j],g=d[j+1],b=d[j+2],mx=Math.max(r,g,b),mn=Math.min(r,g,b),df=mx-mn;
+  if(!df||mx/255<vm||df/mx<sm)continue;
+  let hh;if(mx===r)hh=60*(((g-b)/df+6)%6);else if(mx===g)hh=60*((b-r)/df+2);else hh=60*((r-g)/df+4);
+  if(hh>=P.hmin&&hh<=P.hmax)m[i]=1;
+ }
+ const lab=new Int32Array(N),stk=new Int32Array(N),ord=new Int32Array(N),bl=[];let on=0;
+ for(let s=0;s<N;s++){
+  if(!m[s]||lab[s])continue;
+  const id=bl.length+1;let sp=0;stk[sp++]=s;lab[s]=id;
+  const b={id,a:0,x0:w,x1:0,y0:h,y1:0,sx:0,sy:0,sxx:0,syy:0,sxy:0,o0:on,t:''};
+  while(sp){
+   const p=stk[--sp];ord[on++]=p;const x=p%w,y=(p-x)/w;
+   b.a++;b.sx+=x;b.sy+=y;b.sxx+=x*x;b.syy+=y*y;b.sxy+=x*y;
+   if(x<b.x0)b.x0=x;if(x>b.x1)b.x1=x;if(y<b.y0)b.y0=y;if(y>b.y1)b.y1=y;
+   if(x>0&&m[p-1]&&!lab[p-1]){lab[p-1]=id;stk[sp++]=p-1}
+   if(x<w-1&&m[p+1]&&!lab[p+1]){lab[p+1]=id;stk[sp++]=p+1}
+   if(y>0&&m[p-w]&&!lab[p-w]){lab[p-w]=id;stk[sp++]=p-w}
+   if(y<h-1&&m[p+w]&&!lab[p+w]){lab[p+w]=id;stk[sp++]=p+w}
+  }
+  b.o1=on;bl.push(b);
+ }
+ const out={sq:[],ci:[],ln:[],all:bl};
+ for(const b of bl){
+  if(b.a<20)continue;
+  const bw=b.x1-b.x0+1,bh=b.y1-b.y0+1;
+  b.bw=bw;b.bh=bh;b.cx=b.sx/b.a;b.cy=b.sy/b.a;
+  const vxx=b.sxx/b.a-b.cx*b.cx,vyy=b.syy/b.a-b.cy*b.cy,vxy=b.sxy/b.a-b.cx*b.cy;
+  const t=(vxx+vyy)/2,q=Math.sqrt(((vxx-vyy)/2)**2+vxy*vxy);
+  const el=Math.sqrt((t+q)/Math.max(t-q,0.1)),fill=b.a/(bw*bh);
+  if(el>2.6&&b.a>=40){
+   b.t='ln';let sx=0,sy=0,sa=0,n=0,fx=0,fy=0,fn=0,sl=0,nl=0,sl2=0,nl2=0;const lim=b.y0+Math.max(1,bh*0.3);
+   for(let k=b.o0;k<b.o1;k++){const p=ord[k],x=p%w,y=(p-x)/w,g=G(x,y);if(g.ok&&g.d>=1&&g.d<=3){sx+=x;sy+=y;sa+=g.a;n++}if(g.ok&&g.d>=0.4&&g.d<=1.5){sl+=g.d*Math.tan(g.a*Math.PI/180);nl++}if(g.ok&&g.d>=1.5&&g.d<=3.5){sl2+=g.d*Math.tan(g.a*Math.PI/180);nl2++}if(y<=lim){fx+=x;fy+=y;fn++}}
+   b.lat=nl2?sl2/nl2:(nl?sl/nl:null);if(n){b.tx=sx/n;b.ty=sy/n;b.ang=sa/n}else{b.tx=fx/fn;b.ty=fy/fn;b.ang=G(b.tx,b.ty).a}out.ln.push(b);
+  }else if(el<2&&b.a>=60){
+   const R=holeMap(b,lab,w),cw=Math.max(2,Math.round(bw*.25)),ch=Math.max(2,Math.round(bh*.25));let c=0,tt=0,fa=0;for(let i=0;i<R.length;i++)if(!R[i])fa++;const fill2=fa/(bw*bh);
+   for(const [ox,oy] of [[b.x0,b.y0],[b.x1-cw+1,b.y0],[b.x0,b.y1-ch+1],[b.x1-cw+1,b.y1-ch+1]])
+    for(let y=oy;y<oy+ch;y++)for(let x=ox;x<ox+cw;x++){tt++;if(!R[(y-b.y0)*bw+(x-b.x0)])c++}
+   const cf=c/tt;
+   if(cf>0.6&&fill2>0.8){b.t='sq';b.g=G(b.cx,b.cy);if(b.g.ok)out.sq.push(b)}
+   else if(cf<0.45&&fill2>0.6&&fill2<0.9){b.t='ci';b.g=G(b.cx,b.cy);if(b.g.ok)out.ci.push(b)}
+  }
+ }
+ for(const k of ['sq','ci','ln'])out[k].sort((a,b)=>b.a-a.a);
+ return out;
+}
+function step(){
+ if(!running||!v.videoWidth)return;
+ const now=performance.now(),w=160,h=Math.round(w*v.videoHeight/v.videoWidth);
+ if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h}
+ ctx.drawImage(v,0,0,w,h);
+ const r=analyze(w,h),sq=r.sq[0],ci=r.ci[0],ln=r.ln[0];
+ if(sp&&now-lastSpeak>20000){sp=false;curIt=null;try{speechSynthesis.cancel()}catch(e){}pump()}
+ S.cnt.sq=sq?S.cnt.sq+1:0;S.cnt.ci=ci?S.cnt.ci+1:0;
+ if(sq)S.lastSq=now;if(ci)S.lastCi=now;
+ if(sq||ci||ln)S.lastAny=now;
+ const sqOK=S.cnt.sq>=3,ciOK=S.cnt.ci>=3;
+ let target=null,label='';
+ if(S.state==='seek'){
+  if(now-S.lastSeekMsg>8000){S.lastSeekMsg=now;speak('現在地の四角のQRコードを読み取ります。四角の少し手前に立って、カメラを四角に向けてください。',0)}
+ }else if(S.state==='follow'){
+  if(!S.armGoal&&now-S.lastSq>1500)S.armGoal=true;
+  if(!ciOK&&now-S.lastCi>1500){S.ciFar=false;S.ciNear=false}
+  if(S.toRoom&&sqOK){
+   const near=sq.g.d<=0.7||sq.cy>0.8*h;
+   if(near){label='goal';if(S.room){S.state='done';speak(arriveMsg(),2)}else{S.state='goal';S.goalT=now;speak('ゴールの四角の上です。止まってください。部屋の名前を読み取ります。',2)}}
+   else{
+    if(!S.goalSaid){S.goalSaid=true;speak('ゴールの四角が見えます。四角の上まで進んでください。',2)}
+    target={x:sq.cx,y:sq.cy,a:0};
+   }
+  }else if(ciOK){
+   const near=ci.g.d<=0.7||ci.cy>0.8*h;
+   if(near&&!S.ciNear){
+    S.ciNear=true;S.ciFar=true;
+    
+    circleEvent();
+   }else if(!near&&!S.ciFar){S.ciFar=true;if(S.route&&S.next===S.route.d.a)speak('目的地の部屋の前の円が見えます。円の上まで進んで、止まってください。',2)}
+  }
+  if(!target&&ciOK&&!S.ciNear)target={x:ci.cx,y:ci.cy,a:ci.g.a};if(!target&&ln)target={x:ln.tx,y:ln.ty,a:devAngle(ln),ln:true};
+  if(S.state==='follow'){
+   if(target){
+    const a=target.a;S.angS=S.angS===null?a:S.angS*0.6+a*0.4;
+    const hr=toHour(S.angS);
+    if(hr===S.hCand)S.hN++;else{S.hCand=hr;S.hN=1}
+    if(S.hN>=(target.ln&&hr!=='直進'?8:3)){
+     if(hr!==S.hLast){const was=S.hLast;S.hLast=hr;speak(target.ln?(hr==='直進'?(was===0?'直進してください。':'線の上です。直進してください。'):'線からずれています。'+hr+'に動いてください。'):hText(hr),1)}
+     else if(now-lastSpeak>(target.ln?(hr==='直進'?8000:10000):4000))speak(target.ln&&hr!=='直進'?'まだずれています。'+hr+'に動いてください。':'そのまま、'+hText(hr),0);
+    }
+    S.lastLost=0;label=hr;
+   }else{
+    S.angS=null;S.hLast=0;
+    if(now-S.lastAny>1500&&now-S.lastLost>5000){S.lastLost=now;speak('線が見えません。ゆっくり止まって、カメラの向きを確認してください。',1)}
+   }
+  }
+ }
+ if(running&&now-S.lastQR>300){S.lastQR=now;readQR().then(q=>{if(!q||q.t.length>300||S.state==='done')return;const nm=roomName(q.t);$('raw').textContent='QR読取: '+(nm||'(名前を取り出せません)');const rm=findRoom(nm);if(S.state==='seek'){if(rm)startRoute(rm);return}if(!(S.state==='goal'||(S.state==='follow'&&S.toRoom)))return;if(!rm||(S.route&&rm.id!==S.route.d.id))return;S.room=rm.n;const hh=Math.round(160*v.videoHeight/v.videoWidth),g=makeGeo(160,hh)(q.x*160/v.videoWidth,q.y*hh/v.videoHeight);if(S.state==='goal'||(g.ok&&g.d<=0.7)||q.y>0.8*v.videoHeight){S.state='done';speak(arriveMsg(),2)}})}
+ if(S.state==='goal'&&now-S.goalT>10000){S.goalT=now;speak('QRコードを読み取れません。四角の少し手前に下がるか、カメラの向きを変えてみてください。',2)}
+ // デバッグ描画
+ ctx.lineWidth=1;ctx.font='9px sans-serif';
+ for(const b of r.all){if(!b.t)continue;
+  ctx.strokeStyle=b.t==='sq'?'#f33':b.t==='ci'?'#39f':'#3f3';
+  ctx.strokeRect(b.x0,b.y0,b.bw,b.bh);ctx.fillStyle=ctx.strokeStyle;
+  ctx.fillText(b.t==='sq'?'四角':b.t==='ci'?'円':'線',b.x0,Math.max(9,b.y0-1));}
+ if(target){ctx.fillStyle='#fff';ctx.fillRect(target.x-2,target.y-2,5,5)}
+ $('st').textContent='状態: '+S.state+(S.armGoal?'(ゴール探索)':'')+' / 向き: '+(label||'-')+' / 傾き: '+Math.round(P.pitch)+'度'+' / QR:'+(det?'標準':window.jsQR?'jsQR':'なし');
+}
+async function start(){
+ if($('go').dataset.on)return;
+ if(!goalId){speak('先に目的地を選んでください。部屋の名前を言うか、ボタンを押してください。',2);if(vm)resumeVoice();return}
+ want=false;try{rec&&rec.abort()}catch(e){}
+ try{
+  stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:640},height:{ideal:480}},audio:false});
+ }catch(e){speak('カメラを使えません。カメラの許可を確認してください。',2);$('log').textContent='カメラエラー: '+e.name;if(vm){want=true;beginRec()}return}
+ v.srcObject=stream;await v.play();
+ try{wake=await navigator.wakeLock.request('screen')}catch(e){}
+ reset();
+ $('go').textContent='停止';$('go').classList.add('on');$('go').setAttribute('aria-label','案内を停止');
+ speak('8秒後に開始します。スマホを胸ポケットに入れ、カメラを前方の床に向けてください。',2);
+ running=false;
+ timer=setTimeout(()=>{running=true;reset();S.lastAny=performance.now();speak('案内を開始します。',2);timer=setInterval(step,100)},8000);
+ $('go').dataset.on='1';
+}
+function stop(){
+ running=false;clearTimeout(timer);clearInterval(timer);
+ if(stream)stream.getTracks().forEach(t=>t.stop());
+ try{wake&&wake.release()}catch(e){}
+ $('go').textContent='開始';$('go').classList.remove('on');$('go').setAttribute('aria-label','案内を開始');$('go').dataset.on='';
+ sQ=[];try{speechSynthesis.cancel()}catch(e){}sp=false;busy=false;speak('停止しました。',2);if(vm)resumeVoice();
+}
+$('go').onclick=()=>{$('go').dataset.on?stop():start()};
+addEventListener('deviceorientation',e=>{if(e.beta!=null)P.pitch=Math.max(5,Math.min(80,0.8*P.pitch+0.2*(90-e.beta)))});
+const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+let rec=null,want=false,vm=false;
+const VOICE=/開始|かいし|スタート|すたーと|はじめ|始め/;
+const updVo=()=>{const t=vm?'音声待機をやめる':'音声で開始(待機する)';$('vo').textContent=t;$('vo').setAttribute('aria-label',t)};
+function whenIdle(f){const w=setInterval(()=>{if(!busy&&!speechSynthesis.speaking){clearInterval(w);f()}},300)}
+function beginRec(){
+ if(!SR||!want||running||$('go').dataset.on)return;
+ try{rec&&rec.abort()}catch(e){}
+ const me=new SR();rec=me;me.lang='ja-JP';me.continuous=true;me.interimResults=true;
+ me.onresult=e=>{let t='';for(let i=e.resultIndex;i<e.results.length;i++)t+=e.results[i][0].transcript;
+  $('vmsg').textContent='音声待機中: 「'+t+'」';
+  const rr=roomFromText(t);let ch=false;if(rr&&rr!==goalId){setDest(rr);ch=true}
+  if(VOICE.test(t)){want=false;try{me.abort()}catch(_){}start()}else if(ch){want=false;try{me.abort()}catch(_){}resumeVoice()}};
+ me.onerror=e=>{if(e.error==='not-allowed'||e.error==='service-not-allowed'){want=false;$('vmsg').textContent='マイクの許可が必要です。ブラウザの設定でマイクを許可してください。'}};
+ me.onend=()=>{if(rec===me&&want&&!$('go').dataset.on)setTimeout(beginRec,300)};
+ try{me.start();$('vmsg').textContent='音声待機中:「開始」と言ってください'}catch(e){}
+}
+function resumeVoice(){want=true;whenIdle(beginRec)}
+function voiceOn(){
+ if(!SR){$('vmsg').textContent='このブラウザは音声入力に対応していません。';speak('このブラウザでは、音声で開始できません。',2);return}
+ vm=true;want=true;try{localStorage.setItem('voice','1')}catch(e){}
+ updVo();speak('音声待機を始めます。「開始」と言うと、案内が始まります。',2);
+ whenIdle(beginRec);
+}
+function voiceOff(){vm=false;want=false;try{rec&&rec.abort()}catch(e){}$('vmsg').textContent='';try{localStorage.setItem('voice','0')}catch(e){}updVo();speak('音声待機をやめました。',2)}
+$('vo').onclick=()=>vm?voiceOff():voiceOn();
+const M={R1:{id:'R1',n:'第3PC室',a:0,f:'右'},R2:{id:'R2',n:'506ゼミ室',a:1,f:'左'},R3:{id:'R3',n:'505ゼミ室',a:2,f:'左'},R4:{id:'R4',n:'504ゼミ室',a:3,f:'左'},R5:{id:'R5',n:'CG室',a:4,f:'右'}};
+let goalId='';
+function devAngle(l){
+ if(l.lat==null)return Math.abs(l.ang)>20?l.ang:0;
+ let d=S.dev||'';const L=l.lat;
+ if(d==='右'){if(L<0.6)d=''}else if(d==='左'){if(L>-0.6)d=''}else{if(L>1.2)d='右';else if(L<-1.2)d='左'}
+ S.dev=d;return d==='右'?30:d==='左'?-30:0;
+}
+const opp=s=>s==='右'?'左':'右';
+const RX={R1:/PC|ピーシー|第3|第三|だいさん/i,R2:/506|５０６|五〇六|ごーまるろく|ゴーマルロク/,R3:/505|５０５|五〇五|ごーまるご|ゴーマルゴ/,R4:/504|５０４|五〇四|ごーまるよん|ゴーマルヨン/,R5:/CG|シージー/i};
+function roomFromText(t){for(const k in RX)if(RX[k].test(t))return k;return ''}
+function findRoom(n){if(!n)return null;for(const k in M){const m=M[k];if(n===m.n||n.includes(m.n)||m.n.includes(n))return m}return null}
+function updDest(){document.querySelectorAll('.rb').forEach(b=>b.setAttribute('aria-pressed',b.dataset.id===goalId?'true':'false'))}
+function setDest(id){goalId=id;updDest();$('dmsg').textContent='目的地: '+M[id].n;speak(M[id].n+'が目的地です。',2)}
+for(const k in M){const b=document.createElement('button');b.className='rb';b.dataset.id=k;b.textContent=M[k].n;b.setAttribute('aria-pressed','false');b.onclick=()=>setDest(k);$('destbox').appendChild(b)}
+function startRoute(rm){
+ const d=M[goalId];if(!d)return;
+ if(rm.id===d.id){S.state='done';speak('現在地は、'+rm.n+'です。すでに目的地です。',2);return}
+ S.route={s:rm,d,dir:d.a>rm.a?1:-1};S.next=rm.a;S.toRoom=false;S.state='follow';S.lastSq=performance.now();
+ speak('現在地は、'+rm.n+'です。目的地は、'+d.n+'です。黄色い線に沿って、円まで進んでください。',2);
+}
+function circleEvent(){
+ const R=S.route;if(!R)return;
+ const i=S.next;
+ if(i===R.s.a){S.next=i+R.dir;speak('円で、'+(R.dir>0?R.s.f:opp(R.s.f))+'に曲がってください。',2);return}
+ if(i===R.d.a){const sd=R.dir>0?R.d.f:opp(R.d.f);S.toRoom=true;speak('円の上です。止まってください。'+sd+'に'+R.d.n+'の四角があります。'+sd+'に曲がって、線に沿って進んでください。',2);return}
+ S.next=i+R.dir;beep();
+}
+let voiceOffSaved=false;try{voiceOffSaved=localStorage.getItem('voice')==='0'}catch(e){}
+$('vmsg').textContent=!SR?'このブラウザは音声入力に対応していません。':voiceOffSaved?'音声待機はオフです。':'画面のどこかを1回触ると、音声待機に入ります。';
+let firstTap=true;
+document.addEventListener('pointerup',e=>{
+ if(!firstTap)return;firstTap=false;
+ if(e.target.closest('#go,#vo')||vm||running||$('go').dataset.on||voiceOffSaved)return;
+ voiceOn();
+},true);
+reset();
+</script></body></html>
